@@ -46,6 +46,17 @@ def adducts_from_params(params):
     return adducts + [a for a in extra if a not in adducts]
 
 
+def _dataset_is_centroid(dataset):
+    """ビューアから送ったデータセットなら、送った時の「棒 / 波形」を使う。わからなければ None(点の間隔で決める)。"""
+    provenance = getattr(dataset, "provenance", None)
+    if not isinstance(provenance, dict) or provenance.get("plugin") != "mass_spec":
+        return None
+    if provenance.get("kind") == "centroid":
+        return True
+    centroid = provenance.get("centroid")
+    return centroid if isinstance(centroid, bool) else None
+
+
 def analyze(dataset, params):
     formula_text = (params.get("formula") or "").strip()
     try:
@@ -65,7 +76,8 @@ def analyze(dataset, params):
 
     results = match_all(counts, adducts, x, y, fwhm=float(params.get("fwhm", 0.1) or 0.1),
                         tolerance_ppm=float(params.get("tolerance_ppm", 50.0)),
-                        min_detect_percent=float(params.get("detect_percent", 0.5)))
+                        min_detect_percent=float(params.get("detect_percent", 0.5)),
+                        centroid=_dataset_is_centroid(dataset))
     fmt = LabelFormat(mz_decimals=int(params.get("mz_decimals", 4)), ppm_decimals=int(params.get("ppm_decimals", 1)))
     table = results_table(results, adducts)
     summary = pd.DataFrame([{

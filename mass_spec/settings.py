@@ -24,6 +24,7 @@ DEFAULTS = {
     "extra_adducts": "",
     "fwhm": 0.1,                    # 計算パターンの半値全幅(m/z)
     "tolerance_ppm": 50.0,
+    "centroid_merge_ppm": 10.0,     # 棒のスキャンを平均するとき、同じピークとしてまとめる幅
     "detect_percent": 0.5,
     "pane_count": 3,
     "sync_panes": True,

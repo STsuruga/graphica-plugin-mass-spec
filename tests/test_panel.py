@@ -572,3 +572,66 @@ def test_viewer_follows_the_theme(panel, mzml, monkeypatch):
     assert to_hex(panel.spectrum_plot._line.get_color()) == "#e6e9ec"
     assert to_hex(panel.tic_plot._patches["sample"].get_facecolor()) == "#5fb6be"
     assert "#69737b" in panel.tic_header.text()
+
+
+def _polarity_switching_mzml(tmp_path):
+    from synthetic import gaussian_peaks, tof_grid
+    grid = tof_grid(150.0, 450.0)
+    pos = gaussian_peaks(grid, [350.0], [1000.0], 12000)
+    neg = gaussian_peaks(grid, [250.0], [600.0], 12000)
+    polarities = ["positive", "negative"] * 4
+    scans = [(float(k), grid, pos if p == "positive" else neg) for k, p in enumerate(polarities)]
+    path = write_mzml(tmp_path / "pn.mzML", scans, polarity=polarities)
+    # 強度は 32 bit で書くので、正解も 32 bit に丸めた最大
+    return path, float(np.float32(pos).max()), float(np.float32(neg).max())
+
+
+def test_polarity_switching_run_averages_one_polarity(panel, tmp_path):
+    """M-3: 正負を切り替えた測定は、片方の極性のスキャンだけを平均する。既定は範囲で多い方(同数なら正)。"""
+    path, pos_max, neg_max = _polarity_switching_mzml(tmp_path)
+    _open_all(panel, path)
+    s = panel.spectrum
+    assert s["provenance"]["scans"] == 4 and s["provenance"]["polarity"] == 1
+    assert s["y"].max() == pytest.approx(pos_max, rel=1e-6)              # 半分にならない
+    assert s["y"][np.abs(s["mz"] - 250.0) < 0.05].max() == 0.0           # 負のピークが混ざらない
+    assert "正イオン" in panel.spectrum_header.plain
+    assert panel.polarity_menu.isEnabled()
+    panel.set_polarity(-1)
+    s = panel.spectrum
+    assert s["provenance"]["scans"] == 4 and s["provenance"]["polarity"] == -1
+    assert s["y"].max() == pytest.approx(neg_max, rel=1e-6)
+    assert "負イオン" in panel.spectrum_header.plain
+    # 背景も同じ極性のスキャンだけ
+    panel._on_tic_range_changed("background", 0.0, 1 / 60)
+    assert panel.spectrum["provenance"]["background_scans"] == 1
+    assert panel.spectrum["y"].max() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_single_polarity_run_has_no_polarity_choice(panel, mzml):
+    _open_all(panel, mzml)
+    assert not panel.polarity_menu.isEnabled()
+    assert panel.spectrum["provenance"]["scans"] == 10
+
+
+def test_coarse_profile_file_is_matched_as_profile(panel, tmp_path):
+    """M-4: 間隔 0.1、半値幅 0.7 の波形(四重極を想定)。ファイルの「波形」の記載で扱う。"""
+    from synthetic import gaussian_peaks
+    from mass_spec.chemistry import ion_pattern, parse_adduct, parse_formula
+    grid = np.arange(150.0, 450.0, 0.1)
+    pattern = ion_pattern(parse_formula("C6H12O6"), parse_adduct("[M+Na]+"))
+    y = gaussian_peaks(grid, pattern.mz, pattern.relative * 10.0, 203.0 / 0.7)
+    path = write_mzml(tmp_path / "q.mzML", [(0.0, grid, y), (1.0, grid, y)], profile=True)
+    _open_all(panel, path)
+    assert len(panel.spectrum["peaks"]) <= 6
+    _calculate(panel)
+    header, rows = panel.calc_rows()
+    na = [r for r in rows if r[0] == "[M+Na]+" and r[1] == "M"][0]
+    assert na[-1] == "検出"
+
+
+def test_calculation_only_rows_name_peaks_from_the_true_monoisotopic_peak(panel):
+    """M-5: 「計算のみ」の表でも、C14H4Br14O [M]-• の 1296.879 は M+4。"""
+    _calculate(panel, formula="C14H4Br14O", preset=2, extra="[M]-•")
+    header, rows = panel.calc_rows()
+    row = [r for r in rows if r[0] == "[M]-•" and abs(float(r[2]) - 1296.879) < 0.001][0]
+    assert row[1] == "M+4" and row[-1] == "計算のみ"

@@ -92,6 +92,23 @@ def test_analyzer_matches_and_overlays():
 
 
 @requires_graphica
+def test_analyzer_uses_the_profile_flag_sent_from_the_viewer():
+    """M-4: ビューアから送った粗い波形(間隔 0.1、半値幅 0.7)は、送った時の「波形」の記載で照合する。"""
+    from synthetic import gaussian_peaks
+    from mass_spec.analyzer import PRESET_POSITIVE, analyze
+    from mass_spec.chemistry import ion_pattern, parse_adduct, parse_formula
+    from mass_spec.datasets import spectrum_dataset
+    grid = np.arange(150.0, 450.0, 0.1)
+    pattern = ion_pattern(parse_formula("C6H12O6"), parse_adduct("[M+Na]+"))
+    y = gaussian_peaks(grid, pattern.mz, pattern.relative * 10.0, 203.0 / 0.7)
+    params = {"formula": "C6H12O6", "preset": PRESET_POSITIVE}
+    ds = spectrum_dataset("q", grid, y, "#1f77b4", provenance={"plugin": "mass_spec", "centroid": False})
+    table = analyze(ds, params).table
+    na = table[(table["付加イオン"] == "[M+Na]+") & (table["ピーク"] == "M")].iloc[0]
+    assert na["状態"] == "検出"
+
+
+@requires_graphica
 @pytest.mark.parametrize("params, message", [
     ({"formula": "C6H12Q"}, "元素記号"),
     ({"formula": "C6H12O6", "preset": "下の欄だけ", "extra_adducts": ""}, "付加イオン"),
