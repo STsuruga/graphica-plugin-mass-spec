@@ -77,6 +77,34 @@ def test_parse_adduct_rejects(text):
         parse_adduct(text)
 
 
+@pytest.mark.parametrize("text, readings", [
+    ("M+2H2+", ("[M+2H]2+", "[M+2H2]+")),
+    ("M+H2+", ("[M+H]2+", "[M+H2]+")),
+    ("M+NH4+", ("[M+NH]4+", "[M+NH4]+")),
+    ("2M-2H2-", ("[2M-2H]2-", "[2M-2H2]-")),
+])
+def test_unbracketed_charge_after_a_digit_is_ambiguous(text, readings):
+    """M-6: 括弧なしで数字の直後に電荷があると、2通りに読める。黙って片方にせず、両方を示して知らせる。"""
+    with pytest.raises(FormulaError) as e:
+        parse_adduct(text)
+    for reading in readings:
+        assert reading in str(e.value)
+
+
+@pytest.mark.parametrize("text, charge", [("M+H+", 1), ("M+Na+", 1), ("M-H-", -1), ("M+.", 1), ("2M+Na+", 1)])
+def test_unbracketed_notation_without_the_ambiguity_still_reads(text, charge):
+    assert parse_adduct(text).charge == charge
+
+
+def test_doubly_protonated_ion_mz_by_hand():
+    """[M+2H]2+ の C24H36O6(点検の報告の値 211.1329)。"""
+    mono = 24 * 12.0 + 36 * H + 6 * 15.99491461957
+    expected = (mono + 2 * H - 2 * ELECTRON_MASS) / 2
+    assert expected == pytest.approx(211.1329, abs=1e-4)
+    pattern = ion_pattern(parse_formula("C24H36O6"), parse_adduct("[M+2H]2+"))
+    assert pattern.monoisotopic_mz == pytest.approx(expected, abs=1e-6)
+
+
 def test_split_adducts():
     assert split_adducts("[M+H]+, [M+Na]+ [M+NH4]+;[2M+Na]+") == ["[M+H]+", "[M+Na]+", "[M+NH4]+", "[2M+Na]+"]
 
@@ -140,3 +168,37 @@ def test_gaussian_profile_width_matches_the_given_fwhm():
     assert x[np.argmax(y)] == pytest.approx(500.0, abs=0.05 / 20)
     above = x[y >= 50.0]
     assert above[-1] - above[0] == pytest.approx(0.05, rel=0.1)
+
+
+BR79 = 78.9183376
+O16 = 15.99491461957
+
+
+@pytest.mark.parametrize("formula, adduct, mono, at_mz, label", [
+    # M-5: Br が多く、いちばん軽い M が 0.1% 未満で省かれる例(点検の報告の値)
+    ("C14H4Br14O", "[M]-•", 14 * 12.0 + 4 * H + 14 * BR79 + O16 + ELECTRON_MASS, 1296.879, "M+4"),
+    ("C60H20Br16", "[M+H]+", 60 * 12.0 + 21 * H + 16 * BR79 - ELECTRON_MASS, 2009.851, "M+6"),
+])
+def test_isotope_labels_count_from_the_true_monoisotopic_peak(formula, adduct, mono, at_mz, label):
+    from mass_spec.chemistry import isotope_labels
+    pattern = ion_pattern(parse_formula(formula), parse_adduct(adduct))
+    assert pattern.monoisotopic_mz == pytest.approx(mono, abs=1e-5)
+    assert pattern.relative[0] < 0.1 or pattern.mz[0] > mono + 0.5   # M そのものは表に残らない
+    labels = isotope_labels(pattern)
+    nearest = int(np.argmin(np.abs(pattern.mz - at_mz)))
+    assert pattern.mz[nearest] == pytest.approx(at_mz, abs=1e-3)
+    assert labels[nearest] == label
+
+
+@pytest.mark.parametrize("formula, adduct", [
+    ("C6H12O6", "[M+Na]+"), ("C12Br10O", "[M]-•"), ("C24H12Br12", "[M]+•"), ("C14H4Br14O", "[M]-•"),
+    ("C60H20Br16", "[M+H]+"), ("C6H5SnCl3", "[M]+•"), ("C12H10Se2", "[M+H]+"), ("C24H36O6", "[M+2H]2+"),
+])
+def test_isotope_label_is_the_nominal_shift_from_the_monoisotopic_mz(formula, adduct):
+    """名前 M+k の k は、(m/z − モノアイソトピックの m/z) × 電荷 を丸めた値(別の計算)と同じ。"""
+    from mass_spec.chemistry import isotope_labels
+    pattern = ion_pattern(parse_formula(formula), parse_adduct(adduct))
+    z = abs(pattern.adduct.charge)
+    for m, label in zip(pattern.mz, isotope_labels(pattern)):
+        k = 0 if label == "M" else int(label[1:])
+        assert k == round((m - pattern.monoisotopic_mz) * z), (m, label)

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .chemistry import FormulaError, gaussian_profile, ion_pattern, parse_adduct
+from .chemistry import FormulaError, gaussian_profile, ion_pattern, isotope_labels, parse_adduct
 from .spectra import find_peaks
 
 DEFAULT_FWHM = 0.1   # 計算パターンの半値全幅(m/z)
@@ -52,16 +52,6 @@ class AdductMatch:
         return self.pattern.mz, self.pattern.relative * self.scale / 100.0
 
 
-def _peak_labels(pattern):
-    mono_index = int(np.argmin(np.abs(pattern.mz - pattern.monoisotopic_mz)))
-    base_offset = pattern.offsets[mono_index]
-    labels = []
-    for offset in pattern.offsets:
-        k = int(offset - base_offset)
-        labels.append("M" if k == 0 else f"M{k:+d}")
-    return labels
-
-
 def _tallest_near(peaks_mz, peaks_h, target, tol_ppm):
     if len(peaks_mz) == 0:
         return None
@@ -72,22 +62,24 @@ def _tallest_near(peaks_mz, peaks_h, target, tol_ppm):
     return lo + int(np.argmax(peaks_h[lo:hi]))
 
 
-def match_adduct(counts, adduct, mz, y, fwhm=DEFAULT_FWHM, tolerance_ppm=50.0, min_detect_percent=0.5):
+def match_adduct(counts, adduct, mz, y, fwhm=DEFAULT_FWHM, tolerance_ppm=50.0, min_detect_percent=0.5,
+                 centroid=None):
     """1つの付加イオンについて、計算パターンと実測を照合する。
 
     fwhm は計算パターンの半値全幅(m/z)。min_detect_percent は、計算で最も強いピークに対応する実測ピークが、
-    スペクトル全体の最大に対して何 % 以上あれば「検出」とするか。
+    スペクトル全体の最大に対して何 % 以上あれば「検出」とするか。centroid は実測が棒か波形か
+    (ファイルの記載。None なら点の間隔で決める)。
     """
     fwhm = float(fwhm)
     pattern = ion_pattern(counts, adduct)
     mz = np.asarray(mz, dtype=float)
     y = np.asarray(y, dtype=float)
-    peaks = find_peaks(mz, y)
+    peaks = find_peaks(mz, y, centroid=centroid)
     peaks_mz = np.array([p.mz for p in peaks])
     peaks_h = np.array([p.height for p in peaks])
     spectrum_max = float(np.nanmax(y)) if len(y) else 0.0
 
-    labels = _peak_labels(pattern)
+    labels = isotope_labels(pattern)
     matches = [PeakMatch(label, float(m), float(r))
                for label, m, r in zip(labels, pattern.mz, pattern.relative) if r >= TABLE_MIN_RELATIVE]
     base = max(matches, key=lambda p: p.calc_relative)
