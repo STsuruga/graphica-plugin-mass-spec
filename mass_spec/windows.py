@@ -192,8 +192,8 @@ class SettingsWindow(QWidget):
         group = QGroupBox("平均")
         form = QFormLayout(group)
         self.merge_ppm_spin = spin(0.1, 1000.0, s["centroid_merge_ppm"], decimals=1, step=1.0)
-        self.merge_ppm_spin.setToolTip("棒(centroid)で記録された測定のスキャンを平均するとき、隣どうしがこの幅以内の棒を1本にまとめます\n"
-                                       "(まとまりの幅はこの2倍まで)。"
+        self.merge_ppm_spin.setToolTip("棒(centroid)で記録された測定のスキャンを平均するとき、強い棒から ±この幅の中で、\n"
+                                       "各スキャンから1本ずつ取ってまとめます。四重極・イオントラップなどは 100〜200 ppm が目安。\n"
                                        "波形(profile)の測定には使いません。")
         form.addRow("棒をまとめる幅 (ppm)", self.merge_ppm_spin)
         layout.addWidget(group)

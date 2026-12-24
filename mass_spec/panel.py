@@ -34,8 +34,8 @@ from .mzml import MzmlError, read_mzml
 from .plots import PanePlot, SpectrumPlot, TicPlot, theme_color
 from .settings import load_settings, save_settings
 from .spectra import (
-    LabelFormat, average_spectrum, compact_zeros, find_peaks, majority_polarity, scans_are_centroid,
-    scans_of_polarity, subtract_background,
+    LabelFormat, average_spectrum, average_with_info, compact_zeros, find_peaks, majority_polarity,
+    scans_are_centroid, scans_of_polarity, subtract_background,
 )
 from .windows import CalcWindow, RangeWindow, SettingsWindow
 
@@ -961,7 +961,8 @@ class MassSpecPanel(QWidget):
             # 棒か波形かはファイルの記載で決める(記載が無ければ点の間隔)
             centroid = scans_are_centroid(scans)
             merge_ppm = self.settings["centroid_merge_ppm"]
-            mz, y = average_spectrum(scans, centroid=centroid, merge_ppm=merge_ppm)
+            mz, y, info = average_with_info(scans, centroid=centroid, merge_ppm=merge_ppm)
+            split = info["split_suspected"]
             bg_scans = []
             if self.settings["subtract_background"] and ranges["background"]:
                 bg_scans = scans_of_polarity(run.scans_in_range(*ranges["background"]), polarity)
@@ -976,6 +977,8 @@ class MassSpecPanel(QWidget):
         name = f"{self._run_name(run)} {range_text(*ranges['sample'])}"
         provenance = {"plugin": "mass_spec", "source": run.path, "sample_range_min": list(ranges["sample"]),
                       "scans": len(scans), "centroid": bool(centroid)}
+        if centroid:
+            provenance["merge_ppm"] = merge_ppm
         if mixed:
             provenance["polarity"] = polarity
         if bg_scans:
@@ -984,12 +987,15 @@ class MassSpecPanel(QWidget):
             provenance["background_scans"] = len(bg_scans)
             provenance["negative_clipped"] = self.settings["clip_negative"]
         self.spectrum = {"mz": mz, "y": y, "peaks": peaks, "name": name, "provenance": provenance, "run": run,
-                         "centroid": bool(centroid)}
+                         "centroid": bool(centroid), "split_suspected": bool(split)}
         shown_mz, shown_y = compact_zeros(mz, y)
         self.spectrum_plot.set_spectrum(shown_mz, shown_y, peaks, keep_view=keep_view)
         average = f"{len(scans)} スキャンの平均" if len(scans) > 1 else "1 スキャン"
         if mixed:
             average = ("正イオン " if polarity == 1 else "負イオン ") + average
+        if split:
+            # 強い棒のすぐ近くに別のスキャンだけの棒が残った。1つのピークが割れて低く出ている疑い
+            average += f"。棒がまとめきれていない疑い: 表示 ▸ 表示設定 ▸ 平均 で幅({merge_ppm:g} ppm)を広げてください"
         self.spectrum_header.set_title("スペクトル", f"{name}({average})")
         self._status(f"{name}({len(scans)} スキャンの平均"
                      + (f"、背景 {len(bg_scans)} スキャン" if bg_scans else "") + ")")

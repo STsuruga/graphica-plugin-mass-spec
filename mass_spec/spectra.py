@@ -1,4 +1,5 @@
 """スペクトルの平均・背景の差し引き・ピーク検出・ラベル。GUI にも Graphica 本体にも依存しない。"""
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 import numpy as np
@@ -10,9 +11,16 @@ GRID_TOLERANCE_PPM = 2.0
 # 持ち上がったベースライン上の極大ごとに数万点を歩いて、読み込みが 10 秒を超えた。
 FWHM_SEARCH_POINTS = 100
 # 棒(centroid)のスキャンを平均するとき、同じピークとしてまとめる幅(ppm)。2026-12-25 にユーザーと決めた既定。
-# 隣どうしがこの幅以内ならつなぎ、1つのまとまりは始まりからこの幅の2倍(中心から ±この幅)まで。
+# 強い棒から順に起点にし、中心から ±この幅の中で、各スキャンから1本ずつ取ってまとめる。
 # TOF の棒のスキャンごとのずれ(標準偏差 2〜3 ppm)はまとまり、1 Da 離れた同位体はまとまらない。
 CENTROID_MERGE_PPM = 10.0
+# まとめた後、強い棒(最大のこの割合以上)のすぐ近く(±この倍の幅)に、別のスキャンだけから来たそれなりの棒
+# (強い棒のこの割合以上)が残っていれば、1つのピークがまとめきれずに割れた疑いとして知らせる。
+SPLIT_STRONG_FRACTION = 0.05
+SPLIT_NEIGHBOR_WIDTHS = 3.0
+SPLIT_NEIGHBOR_FRACTION = 0.02
+# 中心を取り直す回数の上限
+MERGE_RECENTER = 10
 # 波形の点の間隔が、近くの典型的な間隔のこの倍より広ければ、0 の点が省かれた区間とみなす。
 GAP_FACTOR = 2.5
 # 典型的な間隔(中央値)をとる、前後の点の数。
@@ -50,13 +58,20 @@ def scans_of_polarity(scans, polarity):
 
 
 def average_spectrum(scans, centroid=None, merge_ppm=CENTROID_MERGE_PPM):
-    """スキャンの平均スペクトル (m/z, 強度)。centroid が None ならスキャンの記載(無ければ点の間隔)で決める。
+    """スキャンの平均スペクトル (m/z, 強度)。中身は average_with_info を見る。"""
+    mz, y, _info = average_with_info(scans, centroid, merge_ppm)
+    return mz, y
+
+
+def average_with_info(scans, centroid=None, merge_ppm=CENTROID_MERGE_PPM):
+    """スキャンの平均スペクトル (m/z, 強度, 情報)。centroid が None ならスキャンの記載(無ければ点の間隔)で決める。
 
     - 波形(profile): 点数が同じで格子のずれが小さければ点の番号ごとに平均する。そうでなければ、全スキャンの点を
       合わせた格子で平均する。各スキャンは点の続く区間の中だけ直線でつなぎ、区間の外(省かれた 0 や測定範囲の外)は 0。
-    - 棒(centroid): 隣どうしが merge_ppm 以内の棒を1本にまとめる(まとまりの幅は 2 × merge_ppm まで。
-      同じスキャンの棒どうしはまとめない)。
-      m/z は強度で重み付けした平均、強度は和 ÷ スキャン数。棒の間を直線でつながない。
+    - 棒(centroid): 強い棒から順に起点にし、中心から ±merge_ppm の中で各スキャンからいちばん強い棒を1本ずつ取って
+      まとめる(中心は取った棒の重み付き平均に取り直す)。m/z は強度で重み付けした平均、強度は和 ÷ スキャン数。
+      棒の間を直線でつながない。
+    情報: {"centroid": 棒か, "split_suspected": 棒のとき、1つのピークがまとめきれずに割れた疑いがあるか}。
     """
     if not scans:
         raise ValueError("平均するスキャンがありません")
@@ -64,8 +79,10 @@ def average_spectrum(scans, centroid=None, merge_ppm=CENTROID_MERGE_PPM):
     if centroid is None:
         centroid = scans_are_centroid(scans)
     if centroid:
-        return _average_sticks(arrays, merge_ppm)
-    return _average_profiles(arrays)
+        mz, y, split = _average_sticks(arrays, merge_ppm)
+        return mz, y, {"centroid": True, "split_suspected": split}
+    mz, y = _average_profiles(arrays)
+    return mz, y, {"centroid": False, "split_suspected": False}
 
 
 def _same_grid(mz, ref_mz):
@@ -160,34 +177,102 @@ def resample_profile(grid, mz, y, spacing=None):
     return out
 
 
-def _merge_sticks(mz, scan_id, merge_ppm):
-    """m/z の昇順の棒を、隣どうしが merge_ppm 以内ならまとめ、まとまりの番号(棒ごと)を返す。
+def _merge_sticks(mz, y, scan_id, merge_ppm):
+    """m/z の昇順の棒をまとめ、まとまりの番号(棒ごと)を返す。
 
-    まとまりは始まりの棒から 2 × merge_ppm 以内に限り、同じスキャンの棒どうしはまとめない。
+    隣との間が merge_ppm より広いところで区切った区間は互いに影響しないので、区間ごとに処理する。
+    同じスキャンの棒が無く、幅が merge_ppm 以内の区間はそのまま1つのまとまり。それ以外は _merge_greedy。
     """
-    if len(mz) == 0:
+    n = len(mz)
+    if n == 0:
         return np.zeros(0, dtype=np.int64)
-    tol = mz * merge_ppm * 1e-6
-    starts = np.r_[True, np.diff(mz) > tol[1:]]
+    rel = merge_ppm * 1e-6
+    starts = np.r_[True, np.diff(mz) > rel * mz[1:]]
+    bounds = np.r_[np.nonzero(starts)[0], n]
     group = np.cumsum(starts) - 1
-    # 鎖のように長くなったまとまりと、同じスキャンの棒が2本入るまとまりだけ、前から順に分け直す
-    needs = np.zeros(group[-1] + 1, dtype=bool)
-    needs[group[(mz - mz[starts][group]) > 2 * tol]] = True
+    first = bounds[:-1]
+    last = bounds[1:] - 1
+    simple = (mz[last] - mz[first]) <= rel * mz[first]
     order = np.lexsort((scan_id, group))
     dup = (group[order][1:] == group[order][:-1]) & (scan_id[order][1:] == scan_id[order][:-1])
-    needs[group[order][1:][dup]] = True
-    sub = np.zeros(len(mz), dtype=np.int64)
-    prev, seen, first, count = -1, set(), 0.0, 0
-    for k in np.nonzero(needs[group])[0]:
-        g = group[k]
-        if g != prev:
-            prev, seen, first, count = g, set(), mz[k], 0
-        elif scan_id[k] in seen or mz[k] - first > 2 * tol[k]:
-            seen, first, count = set(), mz[k], count + 1
-        seen.add(scan_id[k])
-        sub[k] = count
-    _keys, inverse = np.unique(group.astype(np.int64) * (int(sub.max()) + 1) + sub, return_inverse=True)
+    simple[group[order][1:][dup]] = False
+    result = group.astype(np.int64).copy()
+    next_id = len(first)
+    for g in np.nonzero(~simple)[0]:
+        lo, hi = bounds[g], bounds[g + 1]
+        local = _merge_greedy(mz[lo:hi], y[lo:hi], scan_id[lo:hi], rel)
+        # 区間の最初のまとまりは番号 g をそのまま使い、残りに新しい番号を付ける
+        result[lo:hi] = np.where(local == 0, g, next_id + local - 1)
+        next_id += int(local.max())
+    _keys, inverse = np.unique(result, return_inverse=True)
     return inverse
+
+
+def _merge_greedy(mz, y, scan_id, rel):
+    """強い棒から順に起点にし、中心から ±rel(相対)の中で、まだ使っていない棒を各スキャンから1本ずつ取る。
+
+    各スキャンからは、いちばん強い棒(同じ強さなら中心に近い棒)を取る。取った棒の重み付き平均を中心にして
+    取り直す。取り直しで起点が窓から外れたら、起点は次の回にもう一度起点にする。
+    スキャンの順番には左右されない(同じ強さの起点は m/z の小さい方から)。
+    窓の中の棒は数本なので、numpy ではなく素の Python で回す(numpy の呼び出しの手間の方が大きい)。
+    """
+    mzl, yl, sl = mz.tolist(), y.tolist(), scan_id.tolist()
+    assigned = [-1] * len(mzl)
+    cluster = 0
+    for seed in np.lexsort((mz, -y)).tolist():
+        while assigned[seed] < 0:
+            center = mzl[seed]
+            picked = None
+            for _ in range(MERGE_RECENTER):
+                best = {}
+                for i in range(bisect_left(mzl, center * (1 - rel)), bisect_right(mzl, center * (1 + rel))):
+                    if assigned[i] >= 0:
+                        continue
+                    b = best.get(sl[i])
+                    if b is None or yl[i] > yl[b] or (yl[i] == yl[b] and abs(mzl[i] - center) < abs(mzl[b] - center)):
+                        best[sl[i]] = i
+                if not best:
+                    break
+                picked = list(best.values())
+                weight = sum(yl[i] for i in picked)
+                new_center = sum(mzl[i] * yl[i] for i in picked) / weight if weight > 0 else center
+                moved = abs(new_center - center)
+                center = new_center
+                if moved <= center * rel * 1e-3:
+                    break
+            if picked is None:
+                picked = [seed]
+            for i in picked:
+                assigned[i] = cluster
+            cluster += 1
+    return np.array(assigned, dtype=np.int64)
+
+
+def _split_suspected(center, total, group, scan_id, merge_ppm):
+    """強いまとまりのすぐ近くに、別のスキャンだけから来たそれなりのまとまりがあるか(1つのピークが割れた疑い)。"""
+    if len(total) < 2 or np.max(total) <= 0:
+        return False
+    order = np.argsort(group, kind="stable")
+    sorted_scans = scan_id[order]
+    cuts = np.r_[0, np.nonzero(np.diff(group[order]))[0] + 1, len(order)]
+    cache = {}
+
+    def scans_of(c):
+        if c not in cache:
+            cache[c] = set(sorted_scans[cuts[c]:cuts[c + 1]].tolist())
+        return cache[c]
+
+    by_mz = np.argsort(center)
+    sorted_center = center[by_mz]
+    for c in np.nonzero(total >= SPLIT_STRONG_FRACTION * np.max(total))[0]:
+        width = SPLIT_NEIGHBOR_WIDTHS * merge_ppm * 1e-6 * center[c]
+        lo, hi = np.searchsorted(sorted_center, [center[c] - width, center[c] + width])
+        for other in by_mz[lo:hi]:
+            if other == c or total[other] < SPLIT_NEIGHBOR_FRACTION * total[c]:
+                continue
+            if not (scans_of(c) & scans_of(other)):
+                return True
+    return False
 
 
 def _average_sticks(arrays, merge_ppm):
@@ -197,17 +282,19 @@ def _average_sticks(arrays, merge_ppm):
     scan_id = np.concatenate([np.full(len(a[0]), i) for i, a in enumerate(arrays)])
     keep = y != 0
     mz, y, scan_id = mz[keep], y[keep], scan_id[keep]
-    order = np.argsort(mz, kind="stable")
+    order = np.lexsort((scan_id, y, mz))
     mz, y, scan_id = mz[order], y[order], scan_id[order]
-    group = _merge_sticks(mz, scan_id, merge_ppm)
+    group = _merge_sticks(mz, y, scan_id, merge_ppm)
     if len(group) == 0:
-        return np.zeros(0), np.zeros(0)
+        return np.zeros(0), np.zeros(0), False
     total = np.bincount(group, weights=y)
     weighted = np.bincount(group, weights=y * mz)
     plain = np.bincount(group, weights=mz) / np.bincount(group)
     with np.errstate(invalid="ignore", divide="ignore"):
         center = np.where(total > 0, weighted / np.where(total > 0, total, 1.0), plain)
-    return center, total / n
+    split = n > 1 and _split_suspected(center, total, group, scan_id, merge_ppm)
+    by_mz = np.argsort(center, kind="stable")
+    return center[by_mz], total[by_mz] / n, bool(split)
 
 
 def subtract_background(mz, y, bg_mz, bg_y, clip_negative=True, centroid=False, merge_ppm=CENTROID_MERGE_PPM):

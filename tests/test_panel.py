@@ -635,3 +635,19 @@ def test_calculation_only_rows_name_peaks_from_the_true_monoisotopic_peak(panel)
     header, rows = panel.calc_rows()
     row = [r for r in rows if r[0] == "[M]-•" and abs(float(r[2]) - 1296.879) < 0.001][0]
     assert row[1] == "M+4" and row[-1] == "計算のみ"
+
+
+def test_split_centroid_peaks_are_reported_in_the_header(panel, tmp_path):
+    """分解能の低い棒のデータ(30 ppm ばらつく)は、既定の 10 ppm では割れるので見出しで知らせる。幅を広げると消える。"""
+    rng = np.random.default_rng(5)
+    scans = []
+    for k in range(10):
+        mz = np.array([300.0 * (1 + rng.normal(0, 30e-6)), 400.0 * (1 + rng.normal(0, 30e-6))])
+        scans.append((float(k), mz, np.array([1000.0, 500.0])))
+    _open_all(panel, write_mzml(tmp_path / "c.mzML", scans, profile=False))
+    assert panel.spectrum["centroid"] and panel.spectrum["split_suspected"]
+    assert "まとめきれていない" in panel.spectrum_header.plain
+    panel.settings_window.merge_ppm_spin.setValue(200.0)
+    assert not panel.spectrum["split_suspected"]
+    assert "まとめきれていない" not in panel.spectrum_header.plain
+    np.testing.assert_allclose(np.sort(panel.spectrum["y"]), [500.0, 1000.0], rtol=1e-6)

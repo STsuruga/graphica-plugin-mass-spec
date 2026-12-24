@@ -145,14 +145,71 @@ def test_merge_width_of_centroid_sticks_can_be_changed():
     np.testing.assert_allclose(y, [100.0])
 
 
-def test_centroid_sticks_chain_up_to_twice_the_merge_width():
-    """隣どうしが 10 ppm 以内ならつなぐ。まとまりの幅は 20 ppm まで(中心から ±10 ppm)。"""
-    ppm = [0.0, 8.0, 16.0, 24.0]                  # 隣どうしは 8 ppm、全体は 24 ppm
-    scans = [_sticks({500.0 * (1 + d * 1e-6): 100.0}, centroid=True) for d in ppm]
+def test_centroid_sticks_are_taken_within_the_width_around_the_strong_stick():
+    """強い棒を起点に、中心から ±10 ppm の中の棒をまとめる。外の棒は別の棒になる。"""
+    ppm_height = [(-8.0, 50.0), (0.0, 100.0), (8.0, 50.0), (16.0, 20.0)]
+    scans = [_sticks({500.0 * (1 + d * 1e-6): h}, centroid=True) for d, h in ppm_height]
     mz, y = average_spectrum(scans)
-    # 始まりから 20 ppm 以内の 3 本と、残りの 1 本
-    np.testing.assert_allclose(mz, [500.0 * (1 + 8e-6), 500.0 * (1 + 24e-6)], rtol=1e-12)
-    np.testing.assert_allclose(y, [300.0 / 4, 100.0 / 4])
+    # 手で: -8・0・+8 の重み付き平均は 0 ppm、16 ppm(中心から外)は別
+    np.testing.assert_allclose(mz, [500.0, 500.0 * (1 + 16e-6)], rtol=1e-12)
+    np.testing.assert_allclose(y, [200.0 / 4, 20.0 / 4])
+
+
+def _noisy_scans(rng, n_scans, sd_ppm, n_noise, peaks=((300.0, 1000.0),)):
+    scans = []
+    for _ in range(n_scans):
+        mz = [c * (1 + rng.normal(0, sd_ppm * 1e-6)) for c, _h in peaks] + list(rng.uniform(290, 310, n_noise))
+        y = [h for _c, h in peaks] + list(rng.uniform(1, 10, n_noise))
+        scans.append(_Scan(mz, y, centroid=True))
+    return scans
+
+
+def test_noise_sticks_do_not_split_or_join_the_peak():
+    """近くに雑音の棒(高さ 1〜10)があっても、ピークは1本のまま。雑音はピークに足されない。"""
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        scans = _noisy_scans(rng, 50, 3.0, 60)
+        mz, y = average_spectrum(scans)
+        peak_mz = np.array([s.arrays()[0][0] for s in scans])
+        i = int(np.argmax(y))
+        assert y[i] == pytest.approx(1000.0, rel=1e-12)              # 全スキャンの 1000 だけの平均
+        assert mz[i] == pytest.approx(peak_mz.mean(), rel=1e-12)      # 高さが同じなので単純平均
+        assert np.sort(y)[-2] <= 10.0                                 # 割れた残りが無い
+
+
+def test_two_close_peaks_wider_apart_than_the_width_stay_apart():
+    """15 ppm 離れた2本(幅 10 ppm より広い)は、ずれがあっても混ぜない。"""
+    rng = np.random.default_rng(3)
+    scans = _noisy_scans(rng, 50, 2.0, 0, peaks=((500.0, 1000.0), (500.0 * (1 + 15e-6), 300.0)))
+    mz, y = average_spectrum(scans)
+    np.testing.assert_allclose(y, [1000.0, 300.0])
+    np.testing.assert_allclose(mz, [500.0, 500.0 * (1 + 15e-6)], atol=500.0 * 1e-6)
+
+
+def test_scan_order_does_not_change_the_average():
+    rng = np.random.default_rng(11)
+    scans = _noisy_scans(rng, 30, 4.0, 40)
+    mz, y = average_spectrum(scans)
+    for _ in range(3):
+        shuffled = [scans[i] for i in rng.permutation(len(scans))]
+        mz2, y2 = average_spectrum(shuffled)
+        np.testing.assert_array_equal(mz2, mz)
+        np.testing.assert_array_equal(y2, y)
+
+
+def test_split_peak_is_reported_when_the_width_is_too_narrow():
+    """30 ppm ばらつく棒(分解能の低い装置)は 10 ppm では割れるので知らせる。幅を広げれば1本になり、知らせない。"""
+    from mass_spec.spectra import average_with_info
+    rng = np.random.default_rng(5)
+    scans = _noisy_scans(rng, 10, 30.0, 0)
+    _mz, y, info = average_with_info(scans)
+    assert info["centroid"] and info["split_suspected"] and y.max() < 1000.0
+    mz, y, info = average_with_info(scans, merge_ppm=150.0)
+    assert not info["split_suspected"]
+    np.testing.assert_allclose(y, [1000.0])
+    # ばらつきが小さく、雑音があるだけなら知らせない
+    _mz, _y, info = average_with_info(_noisy_scans(rng, 10, 2.0, 60))
+    assert not info["split_suspected"]
 
 
 def test_jittered_centroid_scans_give_one_stick_per_peak():
