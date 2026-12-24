@@ -78,26 +78,205 @@ def test_average_spectrum_by_index_despite_small_grid_shifts(tmp_path):
     assert y.max() > bg_y.max() * 5
 
 
-def test_average_spectrum_interpolates_other_grids():
-    class S:
-        def __init__(self, mz, y):
-            self._a = (np.asarray(mz, float), np.asarray(y, float))
+class _Scan:
+    """arrays() と、mzML の記載(centroid・極性)だけを持つスキャン。"""
 
-        def arrays(self):
-            return self._a
+    def __init__(self, mz, y, centroid=None, polarity=1):
+        self._a = (np.asarray(mz, float), np.asarray(y, float))
+        self.centroid = centroid
+        self.polarity = polarity
 
-    mz, y = average_spectrum([S([1, 2, 3], [0, 2, 0]), S([1.5, 2.5], [4, 4])])
-    np.testing.assert_allclose(mz, [1, 2, 3])
-    np.testing.assert_allclose(y, [0, 3, 0])
+    def arrays(self):
+        return self._a
+
+
+def _sticks(peaks, **kwargs):
+    return _Scan(list(peaks), list(peaks.values()), **kwargs)
+
+
+def test_average_spectrum_of_profiles_on_other_grids():
+    """格子が違う波形は、どのスキャンの点も落とさずに平均する。範囲の外は 0 とみなす。"""
+    mz, y = average_spectrum([_Scan([1, 2, 3], [0, 2, 0], centroid=False),
+                              _Scan([1.5, 2.5], [4, 4], centroid=False)])
+    # 和集合の格子。1 本目は直線でつなぐ(1.5 と 2.5 で 1)。2 本目は 1.5〜2.5 の区間の外を、
+    # 間隔 1 つ分の先に省かれた 0 があるとして直線で下げる(1 と 3 で 2)
+    np.testing.assert_allclose(mz, [1, 1.5, 2, 2.5, 3])
+    np.testing.assert_allclose(y, [(0 + 2) / 2, (1 + 4) / 2, (2 + 4) / 2, (1 + 4) / 2, (0 + 2) / 2])
     with pytest.raises(ValueError):
         average_spectrum([])
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_average_of_centroid_scans_keeps_every_stick(flag):
+    """M-1: 棒の間を直線でつながない。最初のスキャンに無い棒も残す(点検の報告の再現)。"""
+    a = _sticks({200: 50, 300: 1000, 300.5: 5, 301: 200}, centroid=flag)
+    b = _sticks({200: 50, 300: 1000, 301: 200, 400: 800}, centroid=flag)
+    mz, y = average_spectrum([a, b])
+    expected = {200: 50, 300: 1000, 300.5: 2.5, 301: 200, 400: 400}  # 手で: 2スキャンの和 ÷ 2
+    np.testing.assert_allclose(mz, list(expected))
+    np.testing.assert_allclose(y, list(expected.values()))
+
+
+def test_average_of_centroid_scans_merges_jitter_within_10_ppm():
+    """スキャンごとに数 ppm ずれる棒は1本にまとめる。m/z は強度の重み付き平均、高さは和 ÷ スキャン数。"""
+    shifts = [-4, -2, 0, 1, 3, 4]          # ppm
+    heights = [90, 100, 110, 100, 95, 105]
+    scans = [_sticks({500.0 * (1 + d * 1e-6): h, 600.0: 10}, centroid=True) for d, h in zip(shifts, heights)]
+    scans.append(_sticks({600.0: 10}, centroid=True))   # 500 が無いスキャン
+    mz, y = average_spectrum(scans)
+    weighted = sum(500.0 * (1 + d * 1e-6) * h for d, h in zip(shifts, heights)) / sum(heights)
+    np.testing.assert_allclose(mz, [weighted, 600.0], rtol=1e-12)
+    np.testing.assert_allclose(y, [sum(heights) / 7, 10.0])
+
+
+def test_average_of_one_centroid_scan_keeps_close_sticks_apart():
+    scan = _sticks({500.0: 10, 500.003: 20, 700.0: 5}, centroid=True)   # 500 と 500.003 は 6 ppm
+    mz, y = average_spectrum([scan])
+    np.testing.assert_allclose(mz, [500.0, 500.003, 700.0])
+    np.testing.assert_allclose(y, [10, 20, 5])
+
+
+def test_merge_width_of_centroid_sticks_can_be_changed():
+    a = _sticks({500.0: 100}, centroid=True)
+    b = _sticks({500.01: 100}, centroid=True)    # 20 ppm 離れている
+    assert len(average_spectrum([a, b])[0]) == 2
+    mz, y = average_spectrum([a, b], merge_ppm=30.0)
+    np.testing.assert_allclose(mz, [500.005])
+    np.testing.assert_allclose(y, [100.0])
+
+
+def test_centroid_sticks_chain_up_to_twice_the_merge_width():
+    """隣どうしが 10 ppm 以内ならつなぐ。まとまりの幅は 20 ppm まで(中心から ±10 ppm)。"""
+    ppm = [0.0, 8.0, 16.0, 24.0]                  # 隣どうしは 8 ppm、全体は 24 ppm
+    scans = [_sticks({500.0 * (1 + d * 1e-6): 100.0}, centroid=True) for d in ppm]
+    mz, y = average_spectrum(scans)
+    # 始まりから 20 ppm 以内の 3 本と、残りの 1 本
+    np.testing.assert_allclose(mz, [500.0 * (1 + 8e-6), 500.0 * (1 + 24e-6)], rtol=1e-12)
+    np.testing.assert_allclose(y, [300.0 / 4, 100.0 / 4])
+
+
+def test_jittered_centroid_scans_give_one_stick_per_peak():
+    """スキャンごとのずれが標準偏差 3 ppm でも、ピーク 1 つは棒 1 本(高さは半分に割れない)。"""
+    rng = np.random.default_rng(1)
+    centers = np.array([150.0, 151.003, 300.0, 600.0, 900.0, 1200.0])
+    scans = [_sticks(dict(zip(centers * (1 + rng.normal(0, 3e-6, len(centers))), [100.0] * len(centers))),
+                     centroid=True) for _ in range(50)]
+    mz, y = average_spectrum(scans)
+    assert len(mz) == len(centers)
+    np.testing.assert_allclose(mz, centers, rtol=3e-6)
+    np.testing.assert_allclose(y, 100.0)
+
+
+def _zero_suppressed(grid, y, shift_ppm=0.0):
+    keep = y > 0
+    return _Scan(grid[keep] * (1 + shift_ppm * 1e-6), y[keep], centroid=False)
+
+
+def test_average_of_zero_suppressed_profiles_keeps_peaks_missing_from_the_first_scan():
+    """M-2: 0 の点を省いた波形。試料が2スキャン目から出ても消さない。0 を省かずに平均した値と同じになる。"""
+    grid = tof_grid(150.0, 450.0)
+    background = gaussian_peaks(grid, [300.0], [50.0], 12000)
+    ion = gaussian_peaks(grid, [350.0], [1000.0], 12000)
+    full = [background + (ion if k >= 1 else 0.0) for k in range(5)]
+    expected = np.mean(full, axis=0)            # 0 を省かない平均(正解)
+    mz, y = average_spectrum([_zero_suppressed(grid, f) for f in full])
+    index = np.searchsorted(grid, mz)
+    np.testing.assert_allclose(grid[index], mz, rtol=1e-12)
+    np.testing.assert_allclose(y, expected[index], rtol=1e-9, atol=1e-9)
+    peaks = find_peaks(mz, y, min_height=1.0, centroid=False)
+    top = max(peaks, key=lambda p: p.height)
+    assert top.mz == pytest.approx(350.0, abs=350.0 * 2e-6)
+    assert top.height == pytest.approx(800.0, rel=0.01)   # 4/5 × 1000(頂点は補間)
+
+
+def test_average_of_zero_suppressed_profiles_on_drifting_grids():
+    """格子がスキャンごとに数 ppm ずれ、0 も省いた波形(FT の装置の mzML など)。"""
+    grid = tof_grid(300.0, 400.0)
+    scans = []
+    for k in range(5):
+        shifted = grid * (1 + 3.0 * k * 1e-6)    # 格子だけをずらす。ピークの位置は 350 のまま
+        y = gaussian_peaks(shifted, [320.0], [100.0], 12000)
+        if k >= 1:
+            y = y + gaussian_peaks(shifted, [350.0], [1000.0], 12000)
+        keep = y > 0
+        scans.append(_Scan(shifted[keep], y[keep], centroid=False))
+    mz, y = average_spectrum(scans)
+    assert len(mz) < 1.5 * len(grid)             # スキャンの数だけ点が増えない
+    peaks = find_peaks(mz, y, min_height=1.0, centroid=False)
+    big = max(peaks, key=lambda p: p.height)
+    assert big.mz == pytest.approx(350.0, abs=350.0 * 3e-6)
+    assert big.height == pytest.approx(800.0, rel=0.03)
+    small = max((p for p in peaks if abs(p.mz - 320.0) < 0.1), key=lambda p: p.height)
+    assert small.height == pytest.approx(100.0, rel=0.03)
+    # 2つのピークの間(どのスキャンも 0)に値を作らない
+    between = (mz > 330.0) & (mz < 345.0)
+    assert not np.any(y[between] > 0)
+
+
+def test_coarse_profile_from_the_file_is_not_treated_as_centroid(tmp_path):
+    """M-4: 間隔 0.1、半値幅 0.7 の波形(四重極を想定)。ファイルの「波形」の記載を使う。"""
+    from mass_spec import spectra
+    grid = np.arange(400.0, 600.0, 0.1)
+    y = gaussian_peaks(grid, [500.0], [1000.0], 500.0 / 0.7)
+    run = read_mzml(write_mzml(tmp_path / "q.mzML", [(0.0, grid, y)], profile=True))
+    scans = run.ms1_scans()
+    centroid = spectra.scans_are_centroid(scans)
+    assert centroid is False
+    mz, yy = average_spectrum(scans)
+    peaks = find_peaks(mz, yy, min_height=1.0, centroid=centroid)
+    assert len(peaks) == 1
+    assert peaks[0].mz == pytest.approx(500.0, abs=0.01)
+    assert peaks[0].fwhm == pytest.approx(0.7, rel=0.05)
+
+
+def test_centroid_flag_comes_from_the_file_then_from_the_spacing(tmp_path):
+    from mass_spec import spectra
+    grid = tof_grid(150.0, 450.0)
+    assert spectra.scans_are_centroid([_Scan(grid, grid * 0, centroid=True)]) is True
+    assert spectra.scans_are_centroid([_Scan([100.0, 101.0, 105.0], [1, 1, 1], centroid=False)]) is False
+    # 記載が無ければ点の間隔で決める
+    assert spectra.scans_are_centroid([_Scan(grid, grid * 0)]) is False
+    assert spectra.scans_are_centroid([_Scan([100.0, 101.0, 105.0], [1, 1, 1])]) is True
+
+
+def test_scans_of_one_polarity():
+    """M-3: 正負を切り替えた測定は、片方の極性のスキャンだけを平均する。"""
+    from mass_spec import spectra
+    scans = [_Scan([1.0], [1.0], polarity=p) for p in (1, -1, 1, -1, 1)]
+    assert spectra.majority_polarity(scans) == 1
+    assert spectra.majority_polarity(scans[1:4]) == -1
+    assert spectra.majority_polarity(scans[:2]) == 1          # 同数なら正
+    assert [s.polarity for s in spectra.scans_of_polarity(scans, -1)] == [-1, -1]
+    assert spectra.scans_of_polarity(scans, 0) == scans         # 0 は分けない
+
+
+def test_subtract_background_of_centroid_sticks():
+    from mass_spec import spectra
+    mz = np.array([300.0, 400.0, 500.0])
+    y = np.array([100.0, 50.0, 30.0])
+    bg_mz = np.array([300.0 * (1 + 3e-6), 450.0])   # 300 は 3 ppm ずれて同じ棒、450 は試料に無い
+    bg_y = np.array([40.0, 999.0])
+    np.testing.assert_allclose(spectra.subtract_background(mz, y, bg_mz, bg_y, centroid=True), [60, 50, 30])
+
+
+def test_subtract_background_does_not_bridge_omitted_zeros():
+    """背景が 0 を省いた波形でも、省いた区間に値を作らない。"""
+    grid = tof_grid(300.0, 400.0)
+    bg = gaussian_peaks(grid, [320.0, 380.0], [100.0, 100.0], 12000)
+    bg[bg < 5.0] = 0.0      # 裾を切った波形。省いた区間の両端は 5 前後
+    keep = bg > 0
+    sample = gaussian_peaks(grid, [350.0], [500.0], 12000) + bg
+    result = subtract_background(grid, sample, grid[keep], bg[keep])
+    np.testing.assert_allclose(result, sample - bg, atol=1e-9)
 
 
 def test_subtract_background_and_clip():
     mz = np.array([1.0, 2.0, 3.0])
     np.testing.assert_allclose(subtract_background(mz, [5, 1, 3], mz, [1, 2, 1]), [4, 0, 2])
     np.testing.assert_allclose(subtract_background(mz, [5, 1, 3], mz, [1, 2, 1], clip_negative=False), [4, -1, 2])
-    np.testing.assert_allclose(subtract_background(mz, [5, 1, 3], [0.5, 1.5], [2, 2]), [3, 1, 3])  # 背景の範囲外は 0
+    # 背景の点の続く区間の外は、間隔 1 つ分の先の 0 へ直線で下げ、それより外は 0
+    np.testing.assert_allclose(subtract_background(mz, [5, 1, 3], [0.5, 1.5], [2, 2]), [3, 0, 3])
+    np.testing.assert_allclose(subtract_background(mz, [5, 1, 3], [0.5, 1.0], [2, 2]), [3, 1, 3])
 
 
 def test_compact_zeros_keeps_the_shape():
