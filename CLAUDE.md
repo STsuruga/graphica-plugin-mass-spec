@@ -77,4 +77,6 @@ python scripts/build_zip.py --all      # dist/mass_spec-<version>.zip
 - 2026-10-24: v1.1.0 をリリース(https://github.com/STsuruga/graphica-plugin-mass-spec/releases/tag/v1.1.0)。
   本体 2.6.0(プラグイン API 2.2)の「プラグイン」ページ向けのパネル、ビューアの色を本体のテーマから読む(明暗の切り替えにも付いてくる)。
   本体 2.6.0 以上が必要。テスト 150 件、CI(windows-latest、PyPI の graphica-plot 2.6.0)通過。Windows の開発版の本体でライト・ダークの見た目を確認。
+- 2026-12-25: v1.2.0 をリリース(https://github.com/STsuruga/graphica-plugin-mass-spec/releases/tag/v1.2.0)。計算の点検で見つかった M-1〜M-6 の修正
+  (棒の平均・0 を省いた波形・正負の切り替え・棒/波形の見分け・M+k の名前・付加イオンの書き方。PR #1)。テスト 196 件、本体 2.10.0 でも合格。
 - 次: 未定。候補は m/z からの組成式の推定、フラグメント解析、ほかの Bruker 機種の .baf(圧縮方式が違えば msconvert に任せている)。
