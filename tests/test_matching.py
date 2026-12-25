@@ -89,3 +89,26 @@ def test_iron_pattern_labels_m_minus_2():
     labels = [p.label for p in result.peaks]
     assert labels[:2] == ["M-2", "M"]
     assert result.found
+
+
+def test_peak_names_in_the_table_count_from_the_true_monoisotopic_peak():
+    """M-5: 照合の表の「ピーク」の名前。C14H4Br14O [M]-• の 1296.879 は M+4。"""
+    result = match_adduct(parse_formula("C14H4Br14O"), parse_adduct("[M]-•"), np.array([100.0, 101.0]),
+                          np.array([1.0, 1.0]))
+    assert result.status == "測定範囲外"
+    names = {round(p.calc_mz, 3): p.label for p in result.peaks}
+    assert names[1296.879] == "M+4"
+    assert "M" not in names.values()      # M は 1% 未満で表に出ない
+    assert result.monoisotopic is None
+
+
+def test_coarse_profile_is_matched_when_told_it_is_profile():
+    """M-4: 間隔 0.1、半値幅 0.7 の波形でも、波形として扱えば検出する。"""
+    grid = np.arange(150.0, 450.0, 0.1)
+    from synthetic import gaussian_peaks
+    from mass_spec.chemistry import ion_pattern
+    pattern = ion_pattern(GLUCOSE, parse_adduct("[M+Na]+"))
+    y = gaussian_peaks(grid, pattern.mz, pattern.relative * 10.0, 203.0 / 0.7)
+    result = match_adduct(GLUCOSE, parse_adduct("[M+Na]+"), grid, y, centroid=False)
+    assert result.found
+    assert result.monoisotopic.error_ppm == pytest.approx(0.0, abs=20.0)

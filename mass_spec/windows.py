@@ -189,6 +189,15 @@ class SettingsWindow(QWidget):
         form.addRow("ppm の小数点以下の桁数", self.ppm_decimals_spin)
         layout.addWidget(group)
 
+        group = QGroupBox("平均")
+        form = QFormLayout(group)
+        self.merge_ppm_spin = spin(0.1, 1000.0, s["centroid_merge_ppm"], decimals=1, step=1.0)
+        self.merge_ppm_spin.setToolTip("棒(centroid)で記録された測定のスキャンを平均するとき、強い棒から ±この幅の中で、\n"
+                                       "各スキャンから1本ずつ取ってまとめます。四重極・イオントラップなどは 100〜200 ppm が目安。\n"
+                                       "波形(profile)の測定には使いません。")
+        form.addRow("棒をまとめる幅 (ppm)", self.merge_ppm_spin)
+        layout.addWidget(group)
+
         group = QGroupBox("背景")
         form = QFormLayout(group)
         self.subtract_check = QCheckBox("背景の範囲の平均を引く")
@@ -233,7 +242,7 @@ class SettingsWindow(QWidget):
         for w in (self.label_mode_combo, self.intensity_combo):
             w.currentIndexChanged.connect(self._changed)
         for w in (self.label_percent_spin, self.mz_decimals_spin, self.ppm_decimals_spin,
-                  self.subplot_spin, self.centroid_min_spin):
+                  self.subplot_spin, self.centroid_min_spin, self.merge_ppm_spin):
             w.valueChanged.connect(self._changed)
         for w in (self.subtract_check, self.clip_check, self.view_only_check):
             w.toggled.connect(self._changed)
@@ -257,6 +266,7 @@ class SettingsWindow(QWidget):
             transfer_view_only=self.view_only_check.isChecked(),
             subplot_target=self.subplot_spin.value() - 1,
             centroid_min_percent=self.centroid_min_spin.value(),
+            centroid_merge_ppm=self.merge_ppm_spin.value(),
         )
 
     def _choose_msconvert(self):

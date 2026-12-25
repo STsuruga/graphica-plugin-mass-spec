@@ -37,10 +37,17 @@ def _encode(values, dtype, compress):
 
 def mzml_text(scans, mz_dtype="<f8", int_dtype="<f4", compress=True, time_unit="second",
               indexed=False, polarity="positive", profile=True, with_tic=True, param_group=False):
-    """scans: [(時刻, m/z の配列, 強度の配列), ...]。時刻は time_unit の単位。"""
+    """scans: [(時刻, m/z の配列, 強度の配列), ...]。時刻は time_unit の単位。
+
+    polarity はスキャンごとの並び(["positive", "negative", ...])でもよい(正負を切り替える測定)。
+    """
     acc = {"<f8": ("MS:1000523", "64-bit float"), "<f4": ("MS:1000521", "32-bit float")}
     comp = ("MS:1000574", "zlib compression") if compress else ("MS:1000576", "no compression")
-    pol = {"positive": ("MS:1000130", "positive scan"), "negative": ("MS:1000129", "negative scan")}[polarity]
+    pol_cv = {"positive": ("MS:1000130", "positive scan"), "negative": ("MS:1000129", "negative scan")}
+    polarities = [polarity] * len(scans) if isinstance(polarity, str) else list(polarity)
+    if param_group and len(set(polarities)) > 1:
+        raise ValueError("param_group では極性をスキャンごとに変えられません")
+    pol = pol_cv[polarities[0]]
     kind = ("MS:1000128", "profile spectrum") if profile else ("MS:1000127", "centroid spectrum")
     unit = {"second": ("UO:0000010", "second"), "minute": ("UO:0000031", "minute")}[time_unit]
     lines = ['<?xml version="1.0" encoding="utf-8"?>']
@@ -59,7 +66,8 @@ def mzml_text(scans, mz_dtype="<f8", int_dtype="<f4", compress=True, time_unit="
         if param_group:
             lines.append('<referenceableParamGroupRef ref="common"/>')
         else:
-            lines.append(f'<cvParam cvRef="MS" accession="{pol[0]}" name="{pol[1]}" value=""/>')
+            scan_pol = pol_cv[polarities[i]]
+            lines.append(f'<cvParam cvRef="MS" accession="{scan_pol[0]}" name="{scan_pol[1]}" value=""/>')
             lines.append(f'<cvParam cvRef="MS" accession="{kind[0]}" name="{kind[1]}" value=""/>')
         if with_tic:
             lines.append(f'<cvParam cvRef="MS" accession="MS:1000285" name="total ion current" value="{float(np.sum(y)):.6g}"/>')

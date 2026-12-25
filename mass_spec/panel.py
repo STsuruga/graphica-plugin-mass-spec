@@ -14,7 +14,7 @@ import numpy as np
 from matplotlib import colormaps
 from matplotlib.colors import to_hex
 from PySide6.QtCore import QEvent, QProcess, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QActionGroup, QColor, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu, QMenuBar,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSplitterHandle, QSpinBox, QVBoxLayout, QWidget,
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from . import convert
 from .chemistry import (
     NEGATIVE_STANDARD, POSITIVE_STANDARD, FormulaError, average_mass, format_formula, gaussian_profile,
-    ion_pattern, monoisotopic_mass, parse_adduct, parse_formula, split_adducts,
+    ion_pattern, isotope_labels, monoisotopic_mass, parse_adduct, parse_formula, split_adducts,
 )
 from .datasets import (
     centroid_dataset, pattern_datasets, range_text, spectrum_dataset, stick_dataset, tic_dataset,
@@ -33,7 +33,10 @@ from .matching import match_all
 from .mzml import MzmlError, read_mzml
 from .plots import PanePlot, SpectrumPlot, TicPlot, theme_color
 from .settings import load_settings, save_settings
-from .spectra import LabelFormat, average_spectrum, compact_zeros, find_peaks, subtract_background
+from .spectra import (
+    LabelFormat, average_spectrum, average_with_info, compact_zeros, find_peaks, majority_polarity,
+    scans_are_centroid, scans_of_polarity, subtract_background,
+)
 from .windows import CalcWindow, RangeWindow, SettingsWindow
 
 PANEL_NAME = "MS スペクトル"
@@ -193,7 +196,8 @@ MS ビューア
 左の一覧: チェックでその測定の TIC を表示、名前をクリックでその測定を2段目の対象にする。
 1段目 TIC: 左ドラッグで試料の時間範囲、Shift+左ドラッグで背景の範囲。帯の端をドラッグで伸縮、帯の中で移動。
 クリックでその時刻の1スキャン。
-2段目 スペクトル: 選んだ範囲の平均(背景を引く設定なら差し引き後)。左ドラッグでその m/z 範囲に拡大、
+2段目 スペクトル: 選んだ範囲の平均(背景を引く設定なら差し引き後)。波形か棒かはファイルの記載で決める。
+正負を切り替えた測定は片方の極性だけを平均する(表示 ▸ 極性 で切り替え)。左ドラッグでその m/z 範囲に拡大、
 Ctrl+左ドラッグで矩形の拡大、Shift+左ドラッグで Δm/z を測る(同位体の間隔なら電荷数も)。ピークをクリックでラベルを固定。
 右クリックで「3段目の枠にコピー」や転送。
 3段目 枠: 実測のコピーか計算パターンを1つずつ。枠の数と、横軸を枠どうしで同期するかは3段目の下で切り替える。
@@ -202,7 +206,7 @@ Ctrl+左ドラッグで矩形の拡大、Shift+左ドラッグで Δm/z を測�
 グラフの中: ホイールで拡大縮小(Shift で縦)、中ボタンドラッグでパン、ダブルクリックで全体、Backspace で1つ前。
 
 解析 ▸ 同位体パターンの照合 で組成式から同位体パターンと付加イオンを計算し、実測と照合する(結果は枠や本体のプロットへ)。
-表示 ▸ 表示設定 でラベルの本数・桁数、背景、転送の設定。
+表示 ▸ 表示設定 でラベルの本数・桁数、棒をまとめる幅、背景、転送の設定。
 """
 
 
@@ -212,8 +216,9 @@ class MassSpecPanel(QWidget):
         self.ctx = ctx
         self.settings = load_settings(ctx.data_dir)
         self.runs = []
-        self.ranges = {}            # run.path -> {"sample": (t0, t1), "background": (t0, t1) | None}
-        self.spectrum = None        # {"mz", "y", "peaks", "name", "provenance", "run"}
+        # run.path -> {"sample": (t0, t1), "background": (t0, t1) | None, "polarity": +1 / -1 / None(自動)}
+        self.ranges = {}
+        self.spectrum = None        # {"mz", "y", "peaks", "name", "provenance", "run", "centroid"}
         self.calc = None            # {"counts", "formula", "results", "adducts"}
         self.panes = []
         self._process = None
@@ -425,6 +430,17 @@ class MassSpecPanel(QWidget):
         m.addAction("すべてのグラフを全体表示", self.reset_all_views)
         m.addAction("3段目の枠をすべて空にする", self.clear_all_panes)
         m.addSeparator()
+        # 正負を切り替えた測定だけ使える。スペクトルは片方の極性のスキャンだけで平均する
+        self.polarity_menu = m.addMenu("極性(正負を切り替えた測定)")
+        self.polarity_group = QActionGroup(self)
+        self.polarity_actions = {}
+        for polarity, text in ((1, "正イオン (+)"), (-1, "負イオン (−)")):
+            action = self.polarity_menu.addAction(text, lambda p=polarity: self.set_polarity(p))
+            action.setCheckable(True)
+            self.polarity_group.addAction(action)
+            self.polarity_actions[polarity] = action
+        self.polarity_menu.setEnabled(False)
+        m.addSeparator()
         m.addAction("時間範囲の詳細設定…", lambda: self._open_window(self.range_window))
         m.addAction("表示設定…", self.open_settings_window)
 
@@ -463,7 +479,7 @@ class MassSpecPanel(QWidget):
     def apply_settings(self, **values):
         """設定ウィンドウなどからの変更を反映して保存する。"""
         background_changed = any(k in values and values[k] != self.settings[k]
-                                 for k in ("subtract_background", "clip_negative"))
+                                 for k in ("subtract_background", "clip_negative", "centroid_merge_ppm"))
         self.settings.update(values)
         self._save()
         self._apply_label_settings()
@@ -632,6 +648,26 @@ class MassSpecPanel(QWidget):
     def _polarity_text(run):
         return {1: "正イオン (+)", -1: "負イオン (−)"}.get(run.polarity(), "極性混在")
 
+    @staticmethod
+    def _is_polarity_switching(run):
+        """正と負のスキャンが両方ある測定。"""
+        return {1, -1} <= {s.polarity for s in run.ms1_scans()}
+
+    def set_polarity(self, polarity):
+        """正負を切り替えた測定で、平均する極性(+1 / -1)を選ぶ。"""
+        run = self.current_run()
+        if run is None or not self._is_polarity_switching(run):
+            return
+        self.ranges[run.path]["polarity"] = polarity
+        self.compute_spectrum()
+
+    def _update_polarity_menu(self, run):
+        mixed = run is not None and self._is_polarity_switching(run)
+        self.polarity_menu.setEnabled(mixed)
+        if not mixed:
+            for action in self.polarity_actions.values():
+                action.setChecked(False)
+
     def _tic_visible(self, index):
         item = self.run_list.item(index)
         return item is not None and item.checkState() == Qt.CheckState.Checked
@@ -642,6 +678,7 @@ class MassSpecPanel(QWidget):
         traces = [{"times": run.times(), "tics": run.tics(), "color": run.color, "focused": run is current}
                   for i, run in enumerate(self.runs) if self._tic_visible(i)]
         self.tic_plot.set_traces(traces, keep_view=keep_view)
+        self._update_polarity_menu(current)
         if current is not None:
             self._show_ranges(self.ranges[current.path])
             sign = {1: "+", -1: "−"}.get(current.polarity(), "±")
@@ -806,7 +843,7 @@ class MassSpecPanel(QWidget):
         if run is None:
             return
         # 開いた直後は全範囲を試料にし、背景はなし。同じ測定に戻ったときは前の範囲を使う
-        self.ranges.setdefault(run.path, {"sample": None, "background": None})
+        self.ranges.setdefault(run.path, {"sample": None, "background": None, "polarity": None})
         self.redraw_tics(keep_view=len(self.runs) > 1)
         self.compute_spectrum(keep_view=False)
 
@@ -906,6 +943,13 @@ class MassSpecPanel(QWidget):
             self.spectrum_header.set_title("スペクトル")
             return
         scans = run.scans_in_range(*ranges["sample"])
+        mixed = self._is_polarity_switching(run)
+        polarity = 0
+        if mixed:
+            # 正負を切り替えた測定。選んだ極性(既定は範囲で多い方、同数なら正)のスキャンだけを平均する
+            polarity = ranges.get("polarity") or majority_polarity(scans) or 1
+            scans = scans_of_polarity(scans, polarity)
+            self.polarity_actions[polarity].setChecked(True)
         if not scans:
             self.spectrum = None
             self.spectrum_plot.clear()
@@ -914,29 +958,44 @@ class MassSpecPanel(QWidget):
             return
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            mz, y = average_spectrum(scans)
+            # 棒か波形かはファイルの記載で決める(記載が無ければ点の間隔)
+            centroid = scans_are_centroid(scans)
+            merge_ppm = self.settings["centroid_merge_ppm"]
+            mz, y, info = average_with_info(scans, centroid=centroid, merge_ppm=merge_ppm)
+            split = info["split_suspected"]
             bg_scans = []
             if self.settings["subtract_background"] and ranges["background"]:
-                bg_scans = run.scans_in_range(*ranges["background"])
+                bg_scans = scans_of_polarity(run.scans_in_range(*ranges["background"]), polarity)
             if bg_scans:
-                bg_mz, bg_y = average_spectrum(bg_scans)
-                y = subtract_background(mz, y, bg_mz, bg_y, clip_negative=self.settings["clip_negative"])
+                bg_mz, bg_y = average_spectrum(bg_scans, centroid=centroid, merge_ppm=merge_ppm)
+                y = subtract_background(mz, y, bg_mz, bg_y, clip_negative=self.settings["clip_negative"],
+                                        centroid=centroid, merge_ppm=merge_ppm)
             top = float(np.nanmax(y)) if len(y) else 0.0
-            peaks = find_peaks(mz, y, min_height=top * PEAK_FLOOR) if top > 0 else []
+            peaks = find_peaks(mz, y, min_height=top * PEAK_FLOOR, centroid=centroid) if top > 0 else []
         finally:
             QGuiApplication.restoreOverrideCursor()
         name = f"{self._run_name(run)} {range_text(*ranges['sample'])}"
         provenance = {"plugin": "mass_spec", "source": run.path, "sample_range_min": list(ranges["sample"]),
-                      "scans": len(scans)}
+                      "scans": len(scans), "centroid": bool(centroid)}
+        if centroid:
+            provenance["merge_ppm"] = merge_ppm
+        if mixed:
+            provenance["polarity"] = polarity
         if bg_scans:
             name += f" − 背景 {range_text(*ranges['background'])}"
             provenance["background_range_min"] = list(ranges["background"])
             provenance["background_scans"] = len(bg_scans)
             provenance["negative_clipped"] = self.settings["clip_negative"]
-        self.spectrum = {"mz": mz, "y": y, "peaks": peaks, "name": name, "provenance": provenance, "run": run}
+        self.spectrum = {"mz": mz, "y": y, "peaks": peaks, "name": name, "provenance": provenance, "run": run,
+                         "centroid": bool(centroid), "split_suspected": bool(split)}
         shown_mz, shown_y = compact_zeros(mz, y)
         self.spectrum_plot.set_spectrum(shown_mz, shown_y, peaks, keep_view=keep_view)
         average = f"{len(scans)} スキャンの平均" if len(scans) > 1 else "1 スキャン"
+        if mixed:
+            average = ("正イオン " if polarity == 1 else "負イオン ") + average
+        if split:
+            # 強い棒のすぐ近くに別のスキャンだけの棒が残った。1つのピークが割れて低く出ている疑い
+            average += f"。棒がまとめきれていない疑い: 表示 ▸ 表示設定 ▸ 平均 で幅({merge_ppm:g} ppm)を広げてください"
         self.spectrum_header.set_title("スペクトル", f"{name}({average})")
         self._status(f"{name}({len(scans)} スキャンの平均"
                      + (f"、背景 {len(bg_scans)} スキャン" if bg_scans else "") + ")")
@@ -970,7 +1029,8 @@ class MassSpecPanel(QWidget):
         if self.spectrum is not None:
             results = match_all(counts, adducts, self.spectrum["mz"], self.spectrum["y"],
                                 fwhm=self.settings["fwhm"], tolerance_ppm=self.settings["tolerance_ppm"],
-                                min_detect_percent=self.settings["detect_percent"])
+                                min_detect_percent=self.settings["detect_percent"],
+                                centroid=self.spectrum.get("centroid"))
         else:
             results = []
             for a in adducts:
@@ -1042,12 +1102,10 @@ class MassSpecPanel(QWidget):
                 rows.append([adduct, "", "", "", "", "", "", "", f"エラー: {r}"])
                 continue
             if not hasattr(r, "found"):  # 実測なし: IonPattern
-                mono = int(np.argmin(np.abs(r.mz - r.monoisotopic_mz)))
-                for k, (m, rel) in enumerate(zip(r.mz, r.relative)):
+                for label, m, rel in zip(isotope_labels(r), r.mz, r.relative):
                     if rel < 1.0:
                         continue
-                    shift = int(r.offsets[k] - r.offsets[mono])
-                    rows.append([adduct, "M" if shift == 0 else f"M{shift:+d}", fmt.mz(m), "", "",
+                    rows.append([adduct, label, fmt.mz(m), "", "",
                                  f"{rel:.1f}", "", "", "計算のみ"])
                 continue
             for p in r.peaks:

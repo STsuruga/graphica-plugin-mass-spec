@@ -148,7 +148,15 @@ def parse_adduct(text):
     m = _ADDUCT.match(s)
     if not m:
         raise FormulaError(f"付加イオンの表記を読めません: {text!r}([M+H]+ の形で書きます)")
-    multimer, terms, z_digits, z_sign, _radical = m.groups()
+    multimer, terms, z_digits, z_sign, radical = m.groups()
+    trailing = re.search(r"(\d+)\s*$", terms)
+    if "]" not in s and not z_digits and trailing:
+        # 括弧なしで数字の直後に電荷がある(M+2H2+、M+NH4+)。電荷の数字か原子の数か決められない
+        head = re.sub(r"\s+", "", terms[:trailing.start()])
+        whole = re.sub(r"\s+", "", terms)
+        as_charge = f"[{multimer}M{head}]{trailing.group(1)}{z_sign}{radical}"
+        as_atoms = f"[{multimer}M{whole}]{z_sign}{radical}"
+        raise FormulaError(f"付加イオンの表記を2通りに読めます: {text!r}。括弧を付けて {as_charge} か {as_atoms} のように書きます")
     delta = {}
     for sign, count, formula in _ADDUCT_TERM.findall(terms):
         factor = (int(count) if count else 1) * (1 if sign == "+" else -1)
@@ -260,6 +268,24 @@ def ion_pattern(counts, adduct, min_relative=1e-3):
     correction = -z * ELECTRON_MASS / abs(z)
     return IonPattern(adduct, ion, mz + correction, rel, offsets,
                       monoisotopic_mass(ion) / abs(z) + correction)
+
+
+def isotope_labels(pattern):
+    """各ピークの名前(M, M+1, M+2, ...)。M は各元素の主同位体だけからなるイオン。
+
+    パターンのいちばん軽いピークからの質量数の差(offsets)から、主同位体の組成の質量数の差を引いて数える。
+    いちばん軽い同位体が主同位体でない元素(Se、Sn など)や、M が 0.1% 未満で省かれたパターン(Br が多い分子)でも、
+    省き方に左右されない。
+    """
+    mono_offset = 0
+    for el, n in pattern.composition.items():
+        rows = ISOTOPES[el]
+        mono_offset += n * (max(rows, key=lambda r: r[2])[0] - rows[0][0])
+    labels = []
+    for offset in pattern.offsets:
+        k = int(offset) - mono_offset
+        labels.append("M" if k == 0 else f"M{k:+d}")
+    return labels
 
 
 def gaussian_profile(mz, relative, fwhm, points_per_fwhm=20, span_fwhm=4.0):
